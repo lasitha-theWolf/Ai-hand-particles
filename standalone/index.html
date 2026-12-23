@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Hand Particles</title>
+<!--
+  AI HAND PARTICLES: move 262,144 particles with your bare hands.
+  Webcam -> MediaPipe finds 21 points on each hand -> those points become forces -> the GPU moves the particles.
+  Open this file in Chrome or Edge. It needs internet the first time, to load the hand model.
+  Your camera video is processed on your own computer and is never uploaded.
+-->
+<style>
+  :root { color-scheme: dark; --ink: #eef1ff; --dim: #9aa3c7; --key: #6f8cff; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #04050c; color: var(--ink); overflow: hidden;
+    font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #start { position: fixed; inset: 0; display: grid; align-content: center; justify-items: center; gap: 18px; padding: 24px; text-align: center; }
+  #start h1 { margin: 0; font-size: clamp(34px, 7vw, 68px); font-weight: 600; letter-spacing: -.03em; line-height: 1.05; }
+  #start p { margin: 0; max-width: 44ch; color: #c5cbe6; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+  button { font: inherit; font-weight: 600; color: var(--ink); background: rgb(255 255 255 / 8%); border: 1px solid rgb(255 255 255 / 22%);
+    padding: 11px 20px; border-radius: 8px; cursor: pointer; }
+  button:hover { background: rgb(255 255 255 / 16%); }
+  button:focus-visible { outline: 2px solid var(--key); outline-offset: 2px; }
+  button.go { background: var(--ink); color: #0a0d1e; border-color: var(--ink); }
+  #hud { position: fixed; left: 20px; bottom: 18px; color: var(--dim); font-size: 13px; pointer-events: none; }
+  #hud b { color: var(--ink); font-weight: 600; }
+  #cam { position: fixed; right: 18px; bottom: 18px; width: 200px; border-radius: 8px; border: 1px solid rgb(255 255 255 / 18%); background: #000; }
+  #msg { min-height: 1.5em; color: #ffb4a8; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<section id="start">
+  <h1>Move it with your hand</h1>
+  <p>Your webcam finds 21 points on each hand and turns them into forces. The video stays on this computer.</p>
+  <div class="row"><button class="go" id="bCam">Start camera</button><button id="bMouse">Try with the mouse</button></div>
+  <p id="msg" role="status"></p>
+</section>
+<div id="hud" hidden>
+  <div><b id="world"></b> &nbsp;<span id="stat"></span></div>
+  <div>Open palm: push · Pinch: pull · Two hands: stretch · Fist: next world · Keys 1–4</div>
+</div>
+<canvas id="cam" width="320" height="240" hidden></canvas>
+<video id="vid" playsinline muted hidden></video>
+
+<script type="module">
+/* ------------------------------------------------------------------ setup */
+const $ = (id) => document.getElementById(id);
+const Q = new URLSearchParams(location.search);
+const canvas = $("gl");
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, powerPreference: "high-performance", preserveDrawingBuffer: Q.has("offline") });
+const WORLDS = ["Sphere", "Galaxy", "Nebula", "Your hand"];
+const BONES = [0,1, 1,2, 2,3, 3,4, 0,5, 5,6, 6,7, 7,8, 5,9, 9,10, 10,11, 11,12, 9,13, 13,14, 14,15, 15,16, 13,17, 17,18, 18,19, 19,20, 0,17];
+if (!gl || !gl.getExtension("EXT_color_buffer_float")) {
+  $("msg").textContent = "This browser can't run it. Try Chrome or Edge on a computer with a graphics card.";
+  $("bCam").disabled = $("bMouse").disabled = true;
+  throw new Error("WebGL2 float textures are not available");
+}
+gl.getExtension("OES_texture_float_linear");
+
+/* ---------------------------------------------------------------- shaders */
+const QUAD = `#version 300 es
+out vec2 uv; void main(){ vec2 p=vec2(gl_VertexID==1?3.:-1., gl_VertexID==2?3.:-1.); uv=p*.5+.5; gl_Position=vec4(p,0,1);} `;
+
+// One pixel = one particle. Reads position + velocity, writes the next position + velocity.
+const SIM = `#version 300 es
+precision highp float; precision highp int;
+in vec2 uv; layout(location=0) out vec4 oP; layout(location=1) out vec4 oV;
+uniform sampler2D tP, tV;
+uniform float t, dt, blend; uniform int world, prevWorld; uniform float N;
+uniform vec4 H[42];      // 21 points x 2 hands: xyz, w = how present the hand is (0..1)
+uniform vec4 HV[42];     // their velocity
+uniform vec4 pinch[2];   // xyz, w = pinch strength
+uniform vec4 stretch;    // axis.xy, amount, how present two hands are
+uniform vec3 mid;        // the middle between two hands
+const ivec2 B[21]=ivec2[21](ivec2(0,1),ivec2(1,2),ivec2(2,3),ivec2(3,4),ivec2(0,5),ivec2(5,6),ivec2(6,7),ivec2(7,8),ivec2(5,9),ivec2(9,10),ivec2(10,11),ivec2(11,12),ivec2(9,13),ivec2(13,14),ivec2(14,15),ivec2(15,16),ivec2(13,17),ivec2(17,18),ivec2(18,19),ivec2(19,20),ivec2(0,17));
+// integer hash: float hashes lose precision past ~100,000 particles and draw stripes
+vec3 h3(uint n){ uvec3 v=uvec3(n,n^0x9E3779B9u,n+0x7F4A7C15u)*1664525u+1013904223u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; v^=v>>16u; v.x+=v.y*v.z; v.y+=v.z*v.x; v.z+=v.x*v.y; return vec3(v>>8u)/16777216.; }
+mat3 ry(float a){ float c=cos(a),s=sin(a); return mat3(c,0,-s, 0,1,0, s,0,c); }
+mat3 rx(float a){ float c=cos(a),s=sin(a); return mat3(1,0,0, 0,c,s, 0,-s,c); }
+// cheap divergence-free flow: makes the motion look like smoke instead of noise
+vec3 flow(vec3 p){ return vec3(sin(p.y*2.3+t*.5)+cos(p.z*3.1-t*.3), sin(p.z*2.7+t*.4)+cos(p.x*2.9+t*.2), sin(p.x*3.3-t*.35)+cos(p.y*2.1+t*.45)); }
+
+// where particle i wants to be in each world
+vec3 home(int w, float i, vec3 p){
+  float u=(i+.5)/N; uint n=uint(i); vec3 r=h3(n);
+  if(w==0){ float y=1.-2.*u, a=float((n*2654435769u)>>8u)/16777216.*6.2831853, q=sqrt(1.-y*y); vec3 s=vec3(cos(a)*q,y,sin(a)*q);
+    return ry(t*.25)*rx(.35)*s*(.52+.035*r.x*r.x+.015*sin(s.y*9.+t*1.4)); }
+  if(w==1){ float q=.07+pow(u,.62)*.98, arm=floor(r.x*3.), a=arm*2.0943951+q*5.2-t*.28/(q+.25);
+    vec3 m=h3(n+9u); a+=(m.x-.5)*(.35+m.y*m.y*2.6)/(1.+q*1.4); vec3 g=vec3(cos(a)*q,(r.z-.5)*.16*exp(-q*2.4)*(r.y+.4),sin(a)*q);
+    if(m.z>.90) g=normalize(h3(n+31u)-.5)*.17*sqrt(r.y); return rx(-.82)*g; }
+  if(w==2){ float k=floor(r.z*5.), a=u*6.2831853*3.+k*1.2566; float R=.42+.16*cos(1.5*a+t*.5+k*.5);
+    vec3 c=vec3(cos(a)*R, sin(a*1.5+t*.35+k*.3)*.40, sin(a)*R); float w2=.006+.05*pow(r.y,4.);
+    return ry(t*.32)*c+(r-.5)*w2*2.; }
+  // world 3: walk along the bones of the tracked hand
+  int hand=(H[21].w>.05 && (H[0].w<=.05 || r.x>.5))?21:0; if(H[hand].w<=.05) return normalize(p+1e-4)*(.45+.5*r.y)+.05*flow(p);
+  ivec2 b=B[int(mod(i,21.))]; float f=r.y; vec3 a=H[hand+b.x].xyz, c=H[hand+b.y].xyz; if(h3(n+5u).x<.34){ a=mix(H[hand+1].xyz,H[hand].xyz,r.x); c=mix(H[hand+5].xyz,H[hand+17].xyz,r.x); b.x=9; }
+  float tip=mod(i,21.)<4.?1.:.85; vec3 o=normalize(r-.5+1e-4)*pow(r.z,.5)*.17*distance(H[hand+5].xyz,H[hand+9].xyz)*tip*(b.x==9?1.2:1.); return mix(a,c,f)+o; }
+
+void main(){
+  ivec2 px=ivec2(gl_FragCoord.xy); vec4 P=texelFetch(tP,px,0), V=texelFetch(tV,px,0); vec3 p=P.xyz, v=V.xyz;
+  float i=float(px.x)+float(px.y)*float(textureSize(tP,0).x); float r=h3(uint(i)+77u).x;
+  vec3 T=home(world,i,p); if(blend<1.) T=mix(home(prevWorld,i,p),T,smoothstep(0.,1.,clamp(blend*1.7-r*.7,0.,1.)));
+  if(world!=3){ // two hands: grow the shape and pull it along the line between the hands
+    vec2 ax=stretch.xy; float al=dot(T.xy,ax); vec2 pe=T.xy-ax*al; vec3 S=vec3(ax*al*(1.+stretch.z*1.1)+pe*(1.+stretch.z*.35),T.z*(1.+stretch.z*.35));
+    T=mix(T,S+mid*.55,stretch.w); }
+  float k=world==3?26.:(world==2?7.:9.); vec3 a=(T-p)*k*(.6+.8*r); a+=flow(p*1.7)*(world==2?.22:.10);
+  for(int j=0;j<42;j++){ float w=H[j].w; if(w<.02||world==3) continue; vec3 d=p-H[j].xyz; d.z*=.55; float q=dot(d,d);
+    float g=exp(-q*52.)*w; a+=d/(sqrt(q)+.03)*g*7.5*(1.-pinch[j/21].w); a+=HV[j].xyz*g*3.2; }
+  for(int j=0;j<2;j++){ if(pinch[j].w<.02||world==3) continue; vec3 d=pinch[j].xyz-p; float q=length(d)+.05; vec3 n=d/q;
+    a+=pinch[j].w*(n*7./(q*1.4+.35)+cross(n,vec3(0,0,1))*5./(q*2.+.4)); }
+  v+=a*dt; v*=exp(-dt*(world==3?8.:3.1)); float s=length(v); if(s>6.) v*=6./s; p+=v*dt;
+  oP=vec4(p,1); oV=vec4(v,mix(V.w,min(length(v)*.55,1.6),.12)); }`;
+
+const PV = `#version 300 es
+precision highp float; precision highp int; uniform sampler2D tP,tV; uniform vec2 res; uniform vec4 view; uniform float px, gain, blend; uniform int world, prevWorld; uniform vec3 pal[12]; out vec3 c;
+void main(){ int s=textureSize(tP,0).x; ivec2 u=ivec2(gl_VertexID%s, gl_VertexID/s); vec3 p=texelFetch(tP,u,0).xyz; float e=texelFetch(tV,u,0).w;
+  float z=2.6-p.z; vec2 q=p.xy*2.6/z*view.z+view.xy; gl_Position=vec4(q/vec2(res.x/res.y,1.),0,1);
+  uint n=uint(gl_VertexID)*747796405u+2891336453u; n=((n>>((n>>28u)+4u))^n)*277803737u; float r=float(((n>>22u)^n)>>8u)/16777216., sp=step(.985,r);
+  gl_PointSize=clamp(px*(1.+sp*1.2)*2.6/z,1.,9.);
+  float d=clamp(length(p.xy)*1.1,0.,1.); vec3 A=mix(mix(pal[world*3],pal[world*3+1],smoothstep(.1,.9,mix(d,r,.35))),pal[world*3+2],clamp(e*.8+sp*.5,0.,1.));
+  vec3 A0=mix(mix(pal[prevWorld*3],pal[prevWorld*3+1],smoothstep(.1,.9,mix(d,r,.35))),pal[prevWorld*3+2],clamp(e*.8+sp*.5,0.,1.));
+  float fade=smoothstep(4.2,2.0,z)*.75+.25; c=mix(A0,A,clamp(blend,0.,1.))*gain*(world==3?.34:1.)*(.6+e*.5+sp*1.6)*fade; }`;
+const PF = `#version 300 es
+precision highp float; in vec3 c; out vec4 o; void main(){ vec2 q=gl_PointCoord*2.-1.; float d=dot(q,q); if(d>1.) discard; o=vec4(c*(1.-d)*(1.-d*.4),1);} `;
+const BLUR = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D a; uniform vec2 d; void main(){ vec3 s=texture(a,uv).rgb*.227;
+ s+=(texture(a,uv+d*1.385).rgb+texture(a,uv-d*1.385).rgb)*.316; s+=(texture(a,uv+d*3.231).rgb+texture(a,uv-d*3.231).rgb)*.0703; o=vec4(s,1);} `;
+const OUT = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D a,b,c; uniform vec3 bg; uniform float t; void main(){ vec3 s=texture(a,uv).rgb+texture(b,uv).rgb*.55+texture(c,uv).rgb*.5;
+ s=1.-exp(-s*1.25); vec2 q=uv-.5; s+=bg*(1.-dot(q,q)*1.6); float n=fract(sin(dot(gl_FragCoord.xy+t,vec2(12.9898,78.233)))*43758.5453); o=vec4(s+(n-.5)/255.,1);} `;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const a = gl.getActiveUniform(p, i); u[a.name.replace("[0]", "")] = gl.getUniformLocation(p, a.name); }
+  return { p, u };
+}
+const sim = program(QUAD, SIM), dots = program(PV, PF), blur = program(QUAD, BLUR), out = program(QUAD, OUT);
+gl.bindVertexArray(gl.createVertexArray());
+
+function target(w, h, count, filter, internal = gl.RGBA16F, type = gl.HALF_FLOAT, data) {
+  const tex = [], fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  for (let i = 0; i < count; i++) {
+    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, gl.RGBA, type, data ? data[i] : null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0); tex.push(t);
+  }
+  gl.drawBuffers(tex.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+  return { w, h, tex, fb };
+}
+const drop = (t) => { t.tex.forEach((x) => gl.deleteTexture(x)); gl.deleteFramebuffer(t.fb); };
+const bind = (loc, unit, tex) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(loc, unit); };
+
+/* ------------------------------------------------------------------ state */
+let side = +(Q.get("side") || 512), A, B2;            // 512 x 512 = 262,144 particles
+function seed() {
+  if (A) { drop(A); drop(B2); }
+  let s = 7; const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
+  const P = new Float32Array(side * side * 4), V = new Float32Array(side * side * 4);
+  for (let i = 0; i < P.length; i += 4) { const a = rnd() * 6.283, z = rnd() * 2 - 1, r = Math.sqrt(1 - z * z) * (1 + rnd()); P[i] = Math.cos(a) * r; P[i + 1] = Math.sin(a) * r; P[i + 2] = z; P[i + 3] = 1; }
+  A = target(side, side, 2, gl.NEAREST, gl.RGBA32F, gl.FLOAT, [P, V]); B2 = target(side, side, 2, gl.NEAREST, gl.RGBA32F, gl.FLOAT);
+}
+seed();
+let scene, m1, m2, w1, w2;
+function resize(w, h) {
+  const d = Math.min(devicePixelRatio || 1, 2); w = w || Math.round(innerWidth * d); h = h || Math.round(innerHeight * d);
+  if (canvas.width === w && canvas.height === h && scene) return;
+  canvas.width = w; canvas.height = h; [scene, m1, m2, w1, w2].forEach((t) => t && drop(t));
+  scene = target(w, h, 1, gl.LINEAR); m1 = target(w >> 2, h >> 2, 1, gl.LINEAR); m2 = target(w >> 2, h >> 2, 1, gl.LINEAR);
+  w1 = target(w >> 4, h >> 4, 1, gl.LINEAR); w2 = target(w >> 4, h >> 4, 1, gl.LINEAR);
+}
+const PAL = new Float32Array([
+  .10,.20,1.0,  .20,.42,1.0,  .92,.95,1.0,     // sphere: electric blue, white where it is moving
+  1.0,.62,.28,  .22,.45,1.0,  1.0,.94,.84,     // galaxy: warm core, blue arms
+  1.0,.08,.22,  .10,.70,.86,  1.0,.86,.80,     // nebula: crimson and teal
+  .30,.48,1.0,  .55,.82,1.0,  1.0,1.0,1.0 ]);  // your hand: ice blue
+const S = { t: 0, world: 0, prev: 0, blend: 1, H: new Float32Array(168), HV: new Float32Array(168), pinch: new Float32Array(8), latch: [false, false], stretch: new Float32Array([1, 0, 0, 0]), mid: new Float32Array(3), base: 0, fist: 0, view: new Float32Array([0, 0, 1, 0]), bg: [.012, .016, .05], gain: 1 };
+function setWorld(n) { n = (n + 4) % 4; if (n === S.world) return; S.prev = S.world; S.world = n; S.blend = 0; $("world").textContent = WORLDS[n]; }
+$("world").textContent = WORLDS[0];
+
+/* ------------------------------------------------- hands -> forces
+   hands: up to two arrays of 21 [x, y, z] in world units (y up, screen height = 2). */
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], (a[2] - b[2]) * .5);
+function useHands(hands, dt) {
+  const ease = 1 - Math.exp(-dt * 22), fade = 1 - Math.exp(-dt * 7);
+  let fists = 0;
+  for (let h = 0; h < 2; h++) {
+    const L = hands[h], o = h * 84;
+    for (let j = 0; j < 21; j++) {
+      const k = o + j * 4, on = S.H[k + 3] > .05;
+      if (L) for (let c = 0; c < 3; c++) {
+        const to = on ? S.H[k + c] + (L[j][c] - S.H[k + c]) * ease : L[j][c];
+        S.HV[k + c] += ((on ? (to - S.H[k + c]) / dt : 0) - S.HV[k + c]) * .5; S.H[k + c] = to;
+      } else for (let c = 0; c < 3; c++) S.HV[k + c] *= 1 - fade;
+      S.H[k + 3] += ((L ? 1 : 0) - S.H[k + 3]) * fade;
+    }
+    let p = 0;
+    if (L) {
+      const palm = dist(L[0], L[9]) || 1, reach = [8, 12, 16, 20].reduce((a, j) => a + dist(L[j], L[0]), 0) / 4 / palm;
+      // pinch: thumb meets index. It latches, so a loose pinch doesn't flicker on and off
+      const gap = dist(L[4], L[8]) / palm, out1 = dist(L[8], L[0]) / palm;
+      S.latch[h] = gap < .32 ? out1 > .9 : gap < .66 && S.latch[h]; p = S.latch[h] ? 1 : 0;
+      if (reach < 1.15 && !p) fists++;                                       // all fingertips back at the palm
+      for (let c = 0; c < 3; c++) S.pinch[h * 4 + c] = (L[4][c] + L[8][c]) / 2;
+    }
+    S.pinch[h * 4 + 3] += (p - S.pinch[h * 4 + 3]) * fade;
+  }
+  // hold a fist for 0.6 s to move to the next world
+  S.fist = fists && !Q.has("offline") ? S.fist + dt : 0; if (S.fist > .6) { setWorld(S.world + 1); S.fist = -1.2; }
+  let two = 0;
+  if (hands[0] && hands[1]) {
+    const a = hands[0][9], b = hands[1][9], dx = b[0] - a[0], dy = b[1] - a[1], d = Math.hypot(dx, dy) || 1; two = 1;
+    if (S.stretch[3] < .05) S.base = Math.min(d, .5);
+    const sg = dx * S.stretch[0] + dy * S.stretch[1] < 0 ? -1 : 1;
+    S.stretch[0] += (sg * dx / d - S.stretch[0]) * fade; S.stretch[1] += (sg * dy / d - S.stretch[1]) * fade;
+    S.stretch[2] += (Math.max(-.5, Math.min(1.3, (d - S.base) * 1.1)) - S.stretch[2]) * fade;
+    for (let c = 0; c < 3; c++) S.mid[c] += ((a[c] + b[c]) / 2 - S.mid[c]) * fade;
+  }
+  S.stretch[3] += (two - S.stretch[3]) * fade * .7;
+}
+
+/* ------------------------------------------------------------ one frame */
+function step(dt) {
+  S.t += dt; S.blend = Math.min(1, S.blend + dt / 1.1);
+  gl.useProgram(sim.p); const u = sim.u; gl.disable(gl.BLEND); gl.viewport(0, 0, side, side);
+  gl.uniform1f(u.t, S.t); gl.uniform1f(u.dt, dt); gl.uniform1f(u.blend, S.blend); gl.uniform1f(u.N, side * side);
+  gl.uniform1i(u.world, S.world); gl.uniform1i(u.prevWorld, S.prev);
+  gl.uniform4fv(u.H, S.H); gl.uniform4fv(u.HV, S.HV); gl.uniform4fv(u.pinch, S.pinch); gl.uniform4fv(u.stretch, S.stretch); gl.uniform3fv(u.mid, S.mid);
+  bind(u.tP, 0, A.tex[0]); bind(u.tV, 1, A.tex[1]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, B2.fb); gl.drawArrays(gl.TRIANGLES, 0, 3); [A, B2] = [B2, A];
+}
+function draw() {
+  const { width: w, height: h } = canvas;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fb); gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.useProgram(dots.p); let u = dots.u;
+  gl.uniform2f(u.res, w, h); gl.uniform4fv(u.view, S.view); gl.uniform1f(u.px, Math.max(1.3, h / 620) * S.view[2] ** .5); gl.uniform1f(u.gain, .30 * (512 / side) ** 1.2 * (h > 1000 ? 1 : 1.25) * S.gain);
+  gl.uniform1f(u.blend, S.blend); gl.uniform1i(u.world, S.world); gl.uniform1i(u.prevWorld, S.prev); gl.uniform3fv(u.pal, PAL);
+  bind(u.tP, 0, A.tex[0]); bind(u.tV, 1, A.tex[1]); gl.drawArrays(gl.POINTS, 0, side * side); gl.disable(gl.BLEND);
+  gl.useProgram(blur.p); u = blur.u;
+  const pass = (from, to, x, y) => { gl.bindFramebuffer(gl.FRAMEBUFFER, to.fb); gl.viewport(0, 0, to.w, to.h); bind(u.a, 0, from.tex[0]); gl.uniform2f(u.d, x / to.w, y / to.h); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+  pass(scene, m1, 1, 0); pass(m1, m2, 0, 1); pass(m2, m1, 1.6, 0); pass(m1, m2, 0, 1.6); pass(m2, w1, 1, 0); pass(w1, w2, 0, 1); pass(w2, w1, 2, 0); pass(w1, w2, 0, 2);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h); gl.useProgram(out.p); u = out.u;
+  bind(u.a, 0, scene.tex[0]); bind(u.b, 1, m2.tex[0]); bind(u.c, 2, w2.tex[0]); gl.uniform3fv(u.bg, S.bg); gl.uniform1f(u.t, S.t % 10); gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ------------------------------------------------------ camera + tracking */
+let tracker = null, hands = [], seen = 0, mouse = null, lastVideo = -1;
+const vid = $("vid"), cam = $("cam"), cx = cam.getContext("2d");
+async function startCamera() {
+  $("bCam").disabled = true; $("msg").textContent = "Loading the hand model…";
+  try {
+    const V = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0";
+    const [{ FilesetResolver, HandLandmarker }, stream] = await Promise.all([
+      import(V + "/vision_bundle.mjs"),
+      navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, frameRate: { ideal: 60 } } }) ]);
+    vid.srcObject = stream; await vid.play();
+    const files = await FilesetResolver.forVisionTasks(V + "/wasm");
+    const make = (delegate) => HandLandmarker.createFromOptions(files, { runningMode: "VIDEO", numHands: 2,
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task", delegate } });
+    tracker = await make("GPU").catch(() => make("CPU"));
+    cam.height = Math.round(cam.width * vid.videoHeight / vid.videoWidth); cam.hidden = false; begin();
+  } catch (e) {
+    console.error(e); $("bCam").disabled = false;
+    $("msg").textContent = e.name === "NotAllowedError" ? "The camera is blocked. Allow it in the address bar, then press Start again."
+      : e.name === "NotFoundError" ? "No camera found. Plug one in, or try with the mouse." : "Couldn't load the hand model. Check your internet connection and press Start again.";
+  }
+}
+function track() {
+  if (!tracker || vid.currentTime === lastVideo) return; lastVideo = vid.currentTime;
+  const r = tracker.detectForVideo(vid, performance.now()), asp = canvas.width / canvas.height, k = Q.has("nomirror") ? 1 : -1;
+  // camera picture -> world. x is mirrored, so it feels like looking into a mirror
+  const next = r.landmarks.map((l) => l.map((p) => [k * (p.x - .5) * 2 * Math.min(asp, 1.9), (.5 - p.y) * 2, -p.z * 1.6]));
+  // keep hand 0 and hand 1 the same hands from frame to frame
+  if (next.length === 2 && hands[0] && dist(next[1][9], hands[0][9]) < dist(next[0][9], hands[0][9])) next.reverse();
+  if (next.length || performance.now() - seen > 180) hands = next; if (next.length) seen = performance.now();
+  cx.save(); if (k < 0) { cx.translate(cam.width, 0); cx.scale(-1, 1); } cx.globalAlpha = .55; cx.drawImage(vid, 0, 0, cam.width, cam.height); cx.globalAlpha = 1;
+  cx.strokeStyle = "#fff"; cx.fillStyle = "#7f9bff"; cx.lineWidth = 2;
+  for (const l of r.landmarks) {
+    cx.beginPath(); for (let i = 0; i < BONES.length; i += 2) { const a = l[BONES[i]], b = l[BONES[i + 1]]; cx.moveTo(a.x * cam.width, a.y * cam.height); cx.lineTo(b.x * cam.width, b.y * cam.height); } cx.stroke();
+    for (const p of l) { cx.beginPath(); cx.arc(p.x * cam.width, p.y * cam.height, 3, 0, 7); cx.fill(); }
+  }
+  cx.restore();
+}
+// mouse mode: a flat open hand under the pointer; hold the button to pinch
+const REST = [[0,-.2],[-.07,-.16],[-.12,-.1],[-.16,-.05],[-.2,0],[-.06,.02],[-.07,.09],[-.075,.14],[-.08,.19],[-.02,.03],[-.02,.11],[-.02,.17],[-.02,.22],[.025,.02],[.03,.09],[.033,.14],[.035,.19],[.065,0],[.08,.05],[.088,.09],[.095,.13]];
+function mouseHand() { const { x, y, down } = mouse; return REST.map(([a, b], j) => down && (j === 4 || j === 8) ? [x - .1, y + .1, 0] : [x + a, y + b, 0]); }
+addEventListener("pointermove", (e) => { if (mouse) { mouse.x = (e.clientX / innerWidth - .5) * 2 * innerWidth / innerHeight; mouse.y = (.5 - e.clientY / innerHeight) * 2; } });
+addEventListener("pointerdown", () => { if (mouse) mouse.down = true; }); addEventListener("pointerup", () => { if (mouse) mouse.down = false; });
+addEventListener("keydown", (e) => { if (e.key >= "1" && e.key <= "4") setWorld(+e.key - 1); });
+$("bCam").onclick = startCamera; $("bMouse").onclick = () => { mouse = { x: 1, y: 0, down: false }; begin(); };
+function begin() { $("start").hidden = true; $("hud").hidden = false; running = true; }
+
+/* ------------------------------------------------------------------- loop */
+let running = false, last = 0, slow = 0, fps = 60;
+function loop(now) {
+  requestAnimationFrame(loop); resize();
+  const dt = Math.min(.05, Math.max(.001, (now - last) / 1000)); last = now; fps += (1 / dt - fps) * .05;
+  track(); useHands(mouse ? [mouseHand()] : hands, dt);
+  const n = Math.max(1, Math.round(dt * 60)); for (let i = 0; i < n; i++) step(dt / n); draw();
+  if (running) { $("stat").textContent = `${(side * side).toLocaleString("en")} particles · ${Math.round(fps)} fps`;
+    slow = fps < 32 ? slow + dt : 0; if (slow > 3 && side > 192) { side = side > 384 ? 384 : side > 256 ? 256 : 192; seed(); slow = 0; fps = 60; } } // slower computer: fewer particles
+}
+if (Q.has("offline")) window.HC = { S, step, draw, resize, useHands, setWorld, get side() { return side; } }; // frame-by-frame rendering
+else requestAnimationFrame(loop);
+</script>
+</body>
+</html>
